@@ -5,134 +5,209 @@ import com.qualcomm.robotcore.hardware.Servo;
 final class Turret {
     private enum Mode { AUTO, FORWARD_LOCK }
 
-    private final Servo servo;
+    enum AimState {
+        NOT_CONFIGURED("请校准双舵机炮台、机械角度和限位"),
+        FORWARD_LOCKED("炮台回正固定"),
+        INVALID_TARGET("定位或瞄准目标无效"),
+        OUT_OF_RANGE("目标角超出炮台机械范围"),
+        TRACKING("炮台自动跟踪");
+
+        final String description;
+
+        AimState(String description) {
+            this.description = description;
+        }
+
+        boolean isTracking() {
+            return this == TRACKING;
+        }
+    }
+
+    private final Servo primary;
+    private final Servo secondary;
     private Mode mode = Mode.AUTO;
-    private boolean ready;
-    private boolean outputFailed;
-    private double commandedPosition = Double.NaN;
+    private AimState aimState = AimState.NOT_CONFIGURED;
+    private final boolean pairConfigured;
+    private double commandedDegrees = Double.NaN;
+    private double primaryPosition = Double.NaN;
+    private double secondaryPosition = Double.NaN;
     private long lastUpdateNanos;
     private String status = "等待炮台指令";
 
-    Turret(Servo servo) {
-        this.servo = servo;
+    Turret(Servo primary, Servo secondary) {
+        this.primary = primary;
+        this.secondary = secondary;
+        pairConfigured = hasCalibratedPath();
     }
 
     void startMatch() {
+        if (!pairConfigured) {
+            return;
+        }
         mode = Mode.AUTO;
-        ready = hasCalibratedPath() && hasCalibrationAngles();
-        status = ready ? "等待有效目标角" : "请校准炮台舵机、角度和限位";
+        writePair(0);
+        lastUpdateNanos = System.nanoTime();
     }
 
     void updateMatch(boolean toggleFrontLock, double targetDegrees) {
         if (toggleFrontLock) {
             mode = mode == Mode.AUTO ? Mode.FORWARD_LOCK : Mode.AUTO;
         }
-        if (!ready || outputFailed) {
+        if (!pairConfigured) {
             return;
         }
+
+        long now = System.nanoTime();
         if (mode == Mode.FORWARD_LOCK) {
-            status = "回正固定";
-            moveToward(Config.TURRET_CENTER_POSITION);
-            return;
-        }
-        if (!Double.isFinite(targetDegrees)) {
-            status = "目标角无效，保持上一条舵机指令";
-            lastUpdateNanos = System.nanoTime();
-            return;
-        }
-        if (targetDegrees < Config.TURRET_RIGHT_DEGREES
-                || targetDegrees > Config.TURRET_LEFT_DEGREES) {
-            status = "目标超出炮台限位，请调整车身朝向";
-            lastUpdateNanos = System.nanoTime();
-            return;
-        }
-
-        status = "自动瞄准";
-        double endpointDegrees = targetDegrees < 0
-                ? Config.TURRET_RIGHT_DEGREES : Config.TURRET_LEFT_DEGREES;
-        double endpointPosition = targetDegrees < 0
-                ? Config.TURRET_RIGHT_POSITION : Config.TURRET_LEFT_POSITION;
-        double position = Config.TURRET_CENTER_POSITION
-                + (targetDegrees / endpointDegrees) * (endpointPosition - Config.TURRET_CENTER_POSITION);
-        moveToward(position);
-    }
-
-    void tuneCenter() {
-        if (outputFailed) {
-            return;
-        }
-        if (servo == null || !Config.isServoPosition(Config.TURRET_CENTER_POSITION)) {
-            status = "请填写炮台舵机名和已确认安全的正前方位置";
-            return;
-        }
-        status = "测试正前方";
-        if (!Double.isFinite(commandedPosition)) {
-            writePosition(Config.TURRET_CENTER_POSITION);
+            setAimState(AimState.FORWARD_LOCKED);
+            moveToward(0, now);
+        } else if (!Double.isFinite(targetDegrees)) {
+            holdPosition(AimState.INVALID_TARGET, now);
+        } else if (targetDegrees < Config.TURRET_RIGHT_DEGREES || targetDegrees > Config.TURRET_LEFT_DEGREES) {
+            holdPosition(AimState.OUT_OF_RANGE, now);
+        } else {
+            setAimState(AimState.TRACKING);
+            moveToward(targetDegrees, now);
         }
     }
 
-    void tuneLimit(boolean leftLimit) {
-        if (outputFailed) {
+    void runTuning(Config.TuningTest test) {
+        switch (test) {
+            case TURRET_PRIMARY_CENTER:
+            case TURRET_SECONDARY_CENTER:
+                tuneSingleCenter(test == Config.TuningTest.TURRET_SECONDARY_CENTER);
+                break;
+            case TURRET_CENTER:
+                tuneCenter();
+                break;
+            case TURRET_MIN:
+            case TURRET_MAX:
+                tuneLimit(test == Config.TuningTest.TURRET_MAX);
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void tuneSingleCenter(boolean useSecondary) {
+        Servo servo = useSecondary ? secondary : primary;
+        double center = useSecondary ? Config.TURRET_SECONDARY_CENTER_POSITION : Config.TURRET_CENTER_POSITION;
+        if (servo == null || !Config.isServoPosition(center)) {
+            status = "请填写待测舵机名称和正前方指令";
             return;
         }
-        if (!hasCalibratedPath()) {
-            status = "请填写已确认安全的两个端点、正前方及指令变化率";
+        status = useSecondary ? "辅助舵机正前方测试" : "主舵机正前方测试";
+        writeServoPosition(servo, center);
+    }
+
+    private void tuneCenter() {
+        if (primary == null || secondary == null || !Config.isServoPosition(Config.TURRET_CENTER_POSITION)
+                || !Config.isServoPosition(Config.TURRET_SECONDARY_CENTER_POSITION)) {
+            status = "请填写两只舵机名称和已确认的正前方指令";
             return;
         }
-        status = leftLimit ? "测试左端" : "测试右端";
-        moveToward(leftLimit ? Config.TURRET_LEFT_POSITION : Config.TURRET_RIGHT_POSITION);
+        status = "双舵机正前方测试";
+        writePair(0);
+    }
+
+    private void tuneLimit(boolean leftLimit) {
+        if (!pairConfigured) {
+            status = "请填写两只舵机标定、机械角限位和角度变化率";
+            return;
+        }
+        status = leftLimit ? "双舵机左端测试" : "双舵机右端测试";
+        moveToward(leftLimit ? Config.TURRET_LEFT_DEGREES : Config.TURRET_RIGHT_DEGREES, System.nanoTime());
+    }
+
+    AimState aimState() {
+        return aimState;
     }
 
     String status() {
         return mode + " · " + status;
     }
 
-    double commandedPosition() {
-        return commandedPosition;
+    double commandedDegrees() {
+        return commandedDegrees;
+    }
+
+    double primaryPosition() {
+        return primaryPosition;
+    }
+
+    double secondaryPosition() {
+        return secondaryPosition;
     }
 
     private boolean hasCalibratedPath() {
-        double right = Config.TURRET_RIGHT_POSITION;
-        double left = Config.TURRET_LEFT_POSITION;
-        double center = Config.TURRET_CENTER_POSITION;
-        return servo != null && Config.isServoPosition(right) && Config.isServoPosition(left)
-                && Config.isServoPosition(center) && center > Math.min(right, left)
-                && center < Math.max(right, left)
-                && Double.isFinite(Config.TURRET_POSITION_PER_SECOND)
-                && Config.TURRET_POSITION_PER_SECOND > 0 && Config.TURRET_POSITION_PER_SECOND <= 1;
-    }
-
-    private boolean hasCalibrationAngles() {
-        return Double.isFinite(Config.TURRET_RIGHT_DEGREES)
-                && Double.isFinite(Config.TURRET_LEFT_DEGREES)
+        return primary != null && secondary != null
+                && validPositions(Config.TURRET_RIGHT_POSITION, Config.TURRET_CENTER_POSITION,
+                                  Config.TURRET_LEFT_POSITION)
+                && validPositions(Config.TURRET_SECONDARY_RIGHT_POSITION, Config.TURRET_SECONDARY_CENTER_POSITION,
+                                  Config.TURRET_SECONDARY_LEFT_POSITION)
                 && Config.TURRET_RIGHT_DEGREES >= -180 && Config.TURRET_RIGHT_DEGREES < 0
-                && Config.TURRET_LEFT_DEGREES > 0 && Config.TURRET_LEFT_DEGREES <= 180;
+                && Config.TURRET_LEFT_DEGREES > 0 && Config.TURRET_LEFT_DEGREES <= 180
+                && Double.isFinite(Config.TURRET_DEGREES_PER_SECOND) && Config.TURRET_DEGREES_PER_SECOND > 0;
     }
 
-    private void moveToward(double desiredPosition) {
-        long now = System.nanoTime();
-        if (!Double.isFinite(commandedPosition)) {
-            // 首次输出前无法知道实物角度，从已标定的正前方指令开始。
-            writePosition(Config.TURRET_CENTER_POSITION);
+    private static boolean validPositions(double right, double center, double left) {
+        return Config.isServoPosition(right) && Config.isServoPosition(left)
+                && center > Math.min(right, left)
+                && center < Math.max(right, left);
+    }
+
+    private void holdPosition(AimState state, long now) {
+        lastUpdateNanos = now;
+        setAimState(state);
+    }
+
+    private void setAimState(AimState state) {
+        aimState = state;
+        status = state.description;
+    }
+
+    private void moveToward(double targetDegrees, long now) {
+        if (!Double.isFinite(commandedDegrees)) {
+            // 独立端点测试的第一条轴角指令是正前方。
+            writePair(0);
         } else {
-            double step = Config.TURRET_POSITION_PER_SECOND
-                    * Math.min(0.1, Math.max(0, (now - lastUpdateNanos) * 1e-9));
-            double difference = desiredPosition - commandedPosition;
-            double next = commandedPosition + Math.copySign(Math.min(step, Math.abs(difference)), difference);
-            if (next != commandedPosition) {
-                writePosition(next);
+            double dt = Math.min(.1, Math.max(0, (now - lastUpdateNanos) * 1e-9));
+            double step = Config.TURRET_DEGREES_PER_SECOND * dt;
+            double difference = targetDegrees - commandedDegrees;
+            double next = commandedDegrees + Math.copySign(Math.min(step, Math.abs(difference)), difference);
+            if (next != commandedDegrees) {
+                writePair(next);
             }
         }
         lastUpdateNanos = now;
     }
 
-    private void writePosition(double position) {
-        try {
-            servo.setPosition(position);
-            commandedPosition = position;
-        } catch (RuntimeException exception) {
-            outputFailed = true;
-            status = "舵机指令失败: " + exception.getMessage();
+    private void writePair(double degrees) {
+        double first = positionFor(degrees,
+                Config.TURRET_RIGHT_POSITION, Config.TURRET_CENTER_POSITION, Config.TURRET_LEFT_POSITION);
+        double second = positionFor(degrees, Config.TURRET_SECONDARY_RIGHT_POSITION,
+                Config.TURRET_SECONDARY_CENTER_POSITION, Config.TURRET_SECONDARY_LEFT_POSITION);
+        writeServoPosition(primary, first);
+        writeServoPosition(secondary, second);
+        commandedDegrees = degrees;
+    }
+
+    private static double positionFor(double degrees, double right, double center, double left) {
+        if (degrees == 0) {
+            return center;
+        }
+        // 端点用炮台轴的实测角度，标定已经包含 1:2 齿轮传动。
+        double limit = degrees < 0 ? Config.TURRET_RIGHT_DEGREES : Config.TURRET_LEFT_DEGREES;
+        double endpoint = degrees < 0 ? right : left;
+        return center + (degrees / limit) * (endpoint - center);
+    }
+
+    private void writeServoPosition(Servo servo, double position) {
+        servo.setPosition(position);
+        if (servo == primary) {
+            primaryPosition = position;
+        } else {
+            secondaryPosition = position;
         }
     }
 }

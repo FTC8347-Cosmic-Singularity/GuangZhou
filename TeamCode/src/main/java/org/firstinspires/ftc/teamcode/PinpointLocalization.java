@@ -7,48 +7,87 @@ import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.Pose2D;
 
+import java.util.concurrent.atomic.AtomicReference;
+
 /** 每轮发布经设备状态和数值校验的场地位姿。 */
 public final class PinpointLocalization {
+    enum Startup { FIXED_START, READ_ONLY, AUTO_HANDOFF }
+
+    private static final class Handoff {
+        final GoBildaPinpointDriver device;
+        final Pose2D pose;
+        final Config.Opening opening;
+        final long recordedNanos = System.nanoTime();
+
+        Handoff(GoBildaPinpointDriver device, Pose2D pose, Config.Opening opening) {
+            this.device = device;
+            this.pose = pose;
+            this.opening = opening;
+        }
+
+        boolean isRecent() {
+            return (System.nanoTime() - recordedNanos) / 1_000_000L < Config.AUTO_HANDOFF_MAX_AGE_MS;
+        }
+
+        boolean matches(Pose2D current) {
+            double dx = current.getX(DistanceUnit.INCH) - pose.getX(DistanceUnit.INCH);
+            double dy = current.getY(DistanceUnit.INCH) - pose.getY(DistanceUnit.INCH);
+            double angle = AngleUnit.normalizeDegrees(
+                    current.getHeading(AngleUnit.DEGREES) - pose.getHeading(AngleUnit.DEGREES));
+            return Math.hypot(dx, dy) <= Config.AUTO_HANDOFF_MAX_DISPLACEMENT_INCHES
+                    && Math.abs(angle) <= Config.AUTO_HANDOFF_MAX_HEADING_CHANGE_DEGREES;
+        }
+    }
+
+    private static final AtomicReference<Handoff> AUTO_HANDOFF = new AtomicReference<>();
+
     private final Pose2D startPose;
-    private final boolean initializeFieldPose;
+    private final Startup startup;
+    private Config.Opening opening;
+    private Handoff pendingHandoff;
     private GoBildaPinpointDriver driver;
     private Pose2D pose;
     private boolean startPoseApplied;
     private String status;
 
-    public PinpointLocalization(
-            HardwareMap hardwareMap,
-            String name,
-            double xPodOffsetMm,
-            double yPodOffsetMm,
-            double ticksPerMm,
-            GoBildaPinpointDriver.EncoderDirection xDirection,
-            GoBildaPinpointDriver.EncoderDirection yDirection,
-            Pose2D startPose,
-            boolean initializeFieldPose
-    ) {
-        this.startPose = startPose;
-        this.initializeFieldPose = initializeFieldPose;
+    PinpointLocalization(HardwareMap hardwareMap, String name, double xPodOffsetMm, double yPodOffsetMm,
+                         double ticksPerMm, GoBildaPinpointDriver.EncoderDirection xDirection,
+                         GoBildaPinpointDriver.EncoderDirection yDirection, Config.Opening opening, Startup startup) {
+        this.opening = opening;
+        startPose = opening.startPose();
+        this.startup = startup;
+        if (startup == Startup.FIXED_START) {
+            // 任何重新建立场地基准的入口都会使上一轮交接失效。
+            AUTO_HANDOFF.set(null);
+            if (!isValidPose(startPose) || !Double.isFinite(xPodOffsetMm) || !Double.isFinite(yPodOffsetMm)
+                    || !Double.isFinite(ticksPerMm) || ticksPerMm <= 0
+                    || xDirection == null || yDirection == null) {
+                status = "请配置 Pinpoint 测距轮参数和场地起始位姿";
+                return;
+            }
+        }
         if (name == null || name.trim().isEmpty()) {
             status = "请配置 Pinpoint 名称";
-            return;
-        }
-        if (initializeFieldPose && (!Double.isFinite(xPodOffsetMm) || !Double.isFinite(yPodOffsetMm)
-                || !Double.isFinite(ticksPerMm) || ticksPerMm <= 0
-                || xDirection == null || yDirection == null)) {
-            status = "请配置 Pinpoint 名称、测距轮偏移、分辨率和方向";
-            return;
-        }
-        if (initializeFieldPose && !isValidPose(startPose)) {
-            status = "请配置场地起始位姿";
             return;
         }
 
         try {
             GoBildaPinpointDriver device = hardwareMap.get(GoBildaPinpointDriver.class, name);
-            if (!initializeFieldPose) {
+            if (startup == Startup.READ_ONLY) {
                 driver = device;
                 status = "只读当前设备位姿，未设置场地起点";
+                return;
+            }
+            if (startup == Startup.AUTO_HANDOFF) {
+                Handoff available = AUTO_HANDOFF.get();
+                if (available == null || available.device != device) {
+                    status = "缺少同一 Pinpoint 的有效 AUTO 交接";
+                    return;
+                }
+                pendingHandoff = available;
+                this.opening = available.opening;
+                driver = device;
+                status = "校验 AUTO 结束位姿与当前读数";
                 return;
             }
             // 偏移相对于车体跟踪点。X 轮偏移左正，Y 轮偏移前正。
@@ -56,6 +95,15 @@ public final class PinpointLocalization {
             device.setEncoderResolution(ticksPerMm, DistanceUnit.MM);
             device.setEncoderDirections(xDirection, yDirection);
             device.resetPosAndIMU();
+            // 固件 3 起支持自定义批量读取。只读取本项目用到的状态、周期和位姿。
+            if (device.getDeviceVersion() >= 3) {
+                device.setBulkReadScope(
+                        GoBildaPinpointDriver.Register.DEVICE_STATUS,
+                        GoBildaPinpointDriver.Register.LOOP_TIME,
+                        GoBildaPinpointDriver.Register.X_POSITION,
+                        GoBildaPinpointDriver.Register.Y_POSITION,
+                        GoBildaPinpointDriver.Register.H_ORIENTATION);
+            }
             driver = device;
             status = "Pinpoint 正在校准，请保持车身静止";
         } catch (RuntimeException error) {
@@ -69,6 +117,7 @@ public final class PinpointLocalization {
             return;
         }
 
+        boolean applyingStartPose = false;
         try {
             driver.update();
             GoBildaPinpointDriver.DeviceStatus deviceStatus = driver.getDeviceStatus();
@@ -81,30 +130,75 @@ public final class PinpointLocalization {
                 status = "Pinpoint 缺少有效的本轮读数";
                 return;
             }
-            if (initializeFieldPose && !startPoseApplied) {
-                applyStartPose();
+            if (startup == Startup.FIXED_START && !startPoseApplied) {
+                applyingStartPose = true;
+                driver.setPosition(startPose);
+                startPoseApplied = true;
+                status = "已写入起始位姿，等待新数据";
                 return;
             }
 
             Pose2D current = driver.getPosition();
-            if (isValidPose(current)) {
-                pose = current;
-                status = initializeFieldPose ? "READY" : "READY · 只读当前设备基准";
-            } else {
+            if (!isValidPose(current)) {
                 status = "Pinpoint 位姿数值无效";
+                return;
+            }
+            pose = current;
+            switch (startup) {
+                case AUTO_HANDOFF:
+                    status = startPoseApplied ? "READY · 延续 AUTO 场地基准" : "等待 START 确认 AUTO 交接";
+                    break;
+                case READ_ONLY:
+                    status = "READY · 只读当前设备基准";
+                    break;
+                case FIXED_START:
+                    status = "READY";
+                    break;
             }
         } catch (RuntimeException error) {
-            status = "Pinpoint 读取失败：" + error;
+            if (applyingStartPose) {
+                disable("写入 Pinpoint 起始位姿失败，请重新初始化：" + error);
+            } else {
+                status = "Pinpoint 读取失败：" + error;
+            }
         }
     }
 
     void finishMatchInitialization() {
         // 比赛开始后允许驾驶，避免定位稍后恢复时把已移动的位置错当成起点。
-        if (initializeFieldPose && driver != null && !startPoseApplied) {
-            driver = null;
-            pose = null;
-            status = "开赛前未建立场地基准，请回起点重新初始化";
+        if (driver == null || startup == Startup.READ_ONLY) {
+            return;
         }
+        if (startup == Startup.AUTO_HANDOFF) {
+            // INIT 的位姿用于预览，START 读取一帧新位姿并完成一次交接。
+            update();
+            if (pose == null || !pendingHandoff.isRecent() || !pendingHandoff.matches(pose)
+                    || !AUTO_HANDOFF.compareAndSet(pendingHandoff, null)) {
+                disable(pose == null ? "AUTO 交接失败 · " + status
+                        : "AUTO 交接失败：记录已失效或与结束位姿偏差过大");
+            } else {
+                startPoseApplied = true;
+                status = "READY · 延续 AUTO 场地基准";
+            }
+        } else if (!startPoseApplied) {
+            disable("开赛前未建立场地基准，请回起点重新初始化");
+        }
+    }
+
+    void recordAutoHandoff() {
+        if (startup == Startup.FIXED_START && pose != null) {
+            AUTO_HANDOFF.set(new Handoff(driver, pose, opening));
+        }
+    }
+
+    Config.Opening opening() {
+        return opening;
+    }
+
+    private void disable(String reason) {
+        driver = null;
+        pose = null;
+        status = reason;
     }
 
     public Pose2D pose() {
@@ -115,25 +209,13 @@ public final class PinpointLocalization {
         return status;
     }
 
-    private void applyStartPose() {
-        try {
-            driver.setPosition(startPose);
-            startPoseApplied = true;
-            // 等下轮读取设备返回的新位姿，再发布数据。
-            status = "已写入起始位姿，等待新数据";
-        } catch (RuntimeException error) {
-            driver = null;
-            status = "写入 Pinpoint 起始位姿失败，请重新初始化：" + error;
-        }
-    }
-
     private void handleUnavailableStatus(GoBildaPinpointDriver.DeviceStatus deviceStatus) {
         // 已经使用过起点后，重启或重新校准可能使设备丢失场地基准。
         // 需要从已知起点重新初始化，不能在行驶中自动覆写场地坐标。
-        if (startPoseApplied && (deviceStatus == GoBildaPinpointDriver.DeviceStatus.NOT_READY
+        if ((startPoseApplied || startup == Startup.AUTO_HANDOFF)
+                && (deviceStatus == GoBildaPinpointDriver.DeviceStatus.NOT_READY
                 || deviceStatus == GoBildaPinpointDriver.DeviceStatus.CALIBRATING)) {
-            driver = null;
-            status = "Pinpoint 丢失场地基准，请回起点重新初始化：" + deviceStatus;
+            disable("Pinpoint 丢失场地基准，请回起点重新初始化：" + deviceStatus);
         } else {
             status = "Pinpoint " + deviceStatus;
         }
