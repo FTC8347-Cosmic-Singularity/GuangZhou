@@ -1,6 +1,8 @@
 package org.firstinspires.ftc.teamcode;
 
 import com.qualcomm.robotcore.hardware.DcMotor;
+import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.DcMotorSimple;
 import com.qualcomm.robotcore.hardware.HardwareMap;
 import com.qualcomm.robotcore.hardware.Servo;
 
@@ -14,7 +16,13 @@ final class Hardware {
     final DcMotor backLeft;
     final DcMotor backRight;
     final Servo turret;
+    final Servo turretSecondary;
     final Servo gate;
+    final Servo scoop;
+    final DcMotorEx flywheelPrimary;
+    final DcMotorEx flywheelSecondary;
+    final DcMotorSimple intakePrimary;
+    final DcMotorSimple intakeSecondary;
 
     private final List<String> errors = new ArrayList<>();
 
@@ -25,14 +33,62 @@ final class Hardware {
         backRight = lookup(hardwareMap, DcMotor.class, Config.BACK_RIGHT_NAME);
 
         Servo turretServo = lookup(hardwareMap, Servo.class, Config.TURRET_NAME);
+        Servo turretSecond = lookup(hardwareMap, Servo.class, Config.TURRET_SECONDARY_NAME);
         Servo gateServo = lookup(hardwareMap, Servo.class, Config.GATE_NAME);
-        if (turretServo != null && turretServo == gateServo) {
-            errors.add("炮台和 Gate 指向同一舵机");
-            turretServo = null;
-            gateServo = null;
+        Servo scoopServo = lookup(hardwareMap, Servo.class, Config.SCOOP_NAME);
+        boolean gateTurretConflict = sameServoPort(turretServo, gateServo) || sameServoPort(turretSecond, gateServo);
+        boolean scoopTurretConflict = sameServoPort(turretServo, scoopServo) || sameServoPort(turretSecond, scoopServo);
+        boolean scoopGateConflict = sameServoPort(gateServo, scoopServo);
+        boolean turretConflict = sameServoPort(turretServo, turretSecond) || gateTurretConflict || scoopTurretConflict;
+        if (turretConflict || scoopGateConflict) {
+            errors.add("炮台两路、Gate 和 Scoop 必须使用各自的舵机端口");
         }
-        turret = turretServo;
-        gate = gateServo;
+        turret = turretConflict ? null : turretServo;
+        turretSecondary = turretConflict ? null : turretSecond;
+        gate = gateTurretConflict || scoopGateConflict ? null : gateServo;
+        scoop = scoopTurretConflict || scoopGateConflict ? null : scoopServo;
+
+        DcMotorEx primary = lookup(hardwareMap, DcMotorEx.class, Config.FLYWHEEL_PRIMARY_NAME);
+        DcMotorEx secondary = lookup(hardwareMap, DcMotorEx.class, Config.FLYWHEEL_SECONDARY_NAME);
+        boolean flywheelConflict = sharesDriveMotor(primary) || sharesDriveMotor(secondary)
+                || sameMotorPort(primary, secondary);
+        if (flywheelConflict) {
+            errors.add("飞轮电机与另一个飞轮或底盘电机使用了同一设备");
+        }
+        flywheelPrimary = flywheelConflict ? null : primary;
+        flywheelSecondary = flywheelConflict ? null : secondary;
+
+        DcMotorSimple intake1 = lookup(hardwareMap, DcMotorSimple.class, Config.INTAKE_NAME);
+        DcMotorSimple intake2 = lookup(hardwareMap, DcMotorSimple.class, Config.INTAKE_SECONDARY_NAME);
+        if (sharesDriveOrFlywheelMotor(intake1, primary, secondary)
+                || sharesDriveOrFlywheelMotor(intake2, primary, secondary)
+                || (intake1 != null && intake1 == intake2)) {
+            errors.add("两路吸取、底盘或飞轮重复使用同一电机");
+            intake1 = null;
+            intake2 = null;
+        }
+        intakePrimary = intake1;
+        intakeSecondary = intake2;
+    }
+
+    private static boolean sameServoPort(Servo first, Servo second) {
+        return first != null && second != null && (first == second
+                || (first.getController() != null && first.getController() == second.getController()
+                && first.getPortNumber() == second.getPortNumber()));
+    }
+
+    private static boolean sameMotorPort(DcMotor first, DcMotor second) {
+        return first != null && second != null && (first == second
+                || (first.getController() != null && first.getController() == second.getController()
+                && first.getPortNumber() == second.getPortNumber()));
+    }
+
+    private boolean sharesDriveOrFlywheelMotor(DcMotorSimple motor, DcMotor flywheel1, DcMotor flywheel2) {
+        return motor != null && (sharesDriveMotor(motor) || motor == flywheel1 || motor == flywheel2);
+    }
+
+    private boolean sharesDriveMotor(DcMotorSimple motor) {
+        return motor != null && (motor == frontLeft || motor == frontRight || motor == backLeft || motor == backRight);
     }
 
     String status() {
@@ -43,11 +99,10 @@ final class Hardware {
         if (name == null || name.trim().isEmpty()) {
             return null;
         }
-        try {
-            return hardwareMap.get(type, name);
-        } catch (RuntimeException exception) {
-            errors.add(name + " (" + type.getSimpleName() + "): " + exception.getMessage());
-            return null;
+        T device = hardwareMap.tryGet(type, name);
+        if (device == null) {
+            errors.add("找不到 " + name + " (" + type.getSimpleName() + ")");
         }
+        return device;
     }
 }
