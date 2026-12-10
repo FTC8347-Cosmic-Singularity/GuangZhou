@@ -4,28 +4,30 @@ import com.qualcomm.robotcore.hardware.Servo;
 
 final class Turret {
     private enum Mode { AUTO, FORWARD_LOCK }
+    private enum UnwindPhase { NONE, RETURNING_TO_CENTER, REAIMING }
 
     enum AimState {
-        NOT_CONFIGURED("请校准双舵机炮台、机械角度和限位"),
-        FORWARD_LOCKED("炮台回正固定"),
-        INVALID_TARGET("定位或瞄准目标无效"),
-        OUT_OF_RANGE("目标角超出炮台机械范围"),
-        TRACKING("炮台自动跟踪");
+        NOT_CONFIGURED("请校准双舵机炮台、机械角度和限位", true),
+        FORWARD_LOCKED("炮台回正固定", true),
+        INVALID_TARGET("定位或瞄准目标无效", false),
+        OUT_OF_RANGE("目标角超出炮台机械范围", true),
+        UNWINDING("炮台解缠回转或重新瞄准", true),
+        ALIGNING("炮台指令角尚未进入容差", false),
+        TRACKING("炮台指令角已进入容差", false);
 
         final String description;
+        final boolean cancelsShot;
 
-        AimState(String description) {
+        AimState(String description, boolean cancelsShot) {
             this.description = description;
-        }
-
-        boolean isTracking() {
-            return this == TRACKING;
+            this.cancelsShot = cancelsShot;
         }
     }
 
     private final Servo primary;
     private final Servo secondary;
     private Mode mode = Mode.AUTO;
+    private UnwindPhase unwindPhase = UnwindPhase.NONE;
     private AimState aimState = AimState.NOT_CONFIGURED;
     private final boolean pairConfigured;
     private double commandedDegrees = Double.NaN;
@@ -45,6 +47,7 @@ final class Turret {
             return;
         }
         mode = Mode.AUTO;
+        unwindPhase = UnwindPhase.NONE;
         writePair(0);
         lastUpdateNanos = System.nanoTime();
     }
@@ -57,17 +60,36 @@ final class Turret {
             return;
         }
 
+        // 瞄准解算将正后方归一为 -180°。左端能到 +180° 时也可用等效角。
+        if (targetDegrees == -180 && Config.TURRET_LEFT_DEGREES == 180
+                && (Config.TURRET_RIGHT_DEGREES > -180 || commandedDegrees > 0)) {
+            targetDegrees = 180;
+        }
         long now = System.nanoTime();
-        if (mode == Mode.FORWARD_LOCK) {
+        if (unwindPhase == UnwindPhase.RETURNING_TO_CENTER) {
+            moveToward(0, now);
+            if (commandedDegrees == 0) {
+                unwindPhase = UnwindPhase.REAIMING;
+            }
+        } else if (mode == Mode.FORWARD_LOCK) {
             setAimState(AimState.FORWARD_LOCKED);
             moveToward(0, now);
         } else if (!Double.isFinite(targetDegrees)) {
             holdPosition(AimState.INVALID_TARGET, now);
         } else if (targetDegrees < Config.TURRET_RIGHT_DEGREES || targetDegrees > Config.TURRET_LEFT_DEGREES) {
             holdPosition(AimState.OUT_OF_RANGE, now);
+        } else if (Math.abs(targetDegrees - commandedDegrees) > 180) {
+            // 短路径会穿过炮台后方软限位。先经过线缆中位，再重新读取瞄准目标。
+            unwindPhase = UnwindPhase.RETURNING_TO_CENTER;
+            holdPosition(AimState.UNWINDING, now);
         } else {
-            setAimState(AimState.TRACKING);
             moveToward(targetDegrees, now);
+            if (Math.abs(commandedDegrees - targetDegrees) <= Config.TURRET_AIM_TOLERANCE_DEGREES) {
+                unwindPhase = UnwindPhase.NONE;
+                setAimState(AimState.TRACKING);
+            } else {
+                setAimState(unwindPhase == UnwindPhase.REAIMING ? AimState.UNWINDING : AimState.ALIGNING);
+            }
         }
     }
 
@@ -147,6 +169,7 @@ final class Turret {
                                   Config.TURRET_SECONDARY_LEFT_POSITION)
                 && Config.TURRET_RIGHT_DEGREES >= -180 && Config.TURRET_RIGHT_DEGREES < 0
                 && Config.TURRET_LEFT_DEGREES > 0 && Config.TURRET_LEFT_DEGREES <= 180
+                && Config.TURRET_AIM_TOLERANCE_DEGREES > 0 && Config.TURRET_AIM_TOLERANCE_DEGREES < 180
                 && Double.isFinite(Config.TURRET_DEGREES_PER_SECOND) && Config.TURRET_DEGREES_PER_SECOND > 0;
     }
 
@@ -174,7 +197,8 @@ final class Turret {
             double dt = Math.min(.1, Math.max(0, (now - lastUpdateNanos) * 1e-9));
             double step = Config.TURRET_DEGREES_PER_SECOND * dt;
             double difference = targetDegrees - commandedDegrees;
-            double next = commandedDegrees + Math.copySign(Math.min(step, Math.abs(difference)), difference);
+            double next = Math.abs(difference) <= step
+                    ? targetDegrees : commandedDegrees + Math.copySign(step, difference);
             if (next != commandedDegrees) {
                 writePair(next);
             }

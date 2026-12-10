@@ -59,7 +59,7 @@ public final class Config {
     static final DcMotorSimple.Direction BACK_LEFT_DIRECTION = null;
     static final DcMotorSimple.Direction BACK_RIGHT_DIRECTION = null;
     // 底盘功率上限，范围 (0, 1]，1.0 表示允许满功率输出。
-    static final double DRIVE_MAX_POWER = 1.0;
+    static final double DRIVE_MAX_POWER = 0.9;
 
     // 【待确认】机器人硬件配置中 Pinpoint 设备的名称。
     static final String PINPOINT_NAME = "";
@@ -106,6 +106,8 @@ public final class Config {
     static final double AUTO_HEADING_TOLERANCE_DEGREES = 5;
     // AUTO 结束后允许继承 Pinpoint 基准的窗口与位姿变化范围。
     static final long AUTO_HANDOFF_MAX_AGE_MS = 30_000;
+    // START 后允许短暂读数故障恢复的时间，不延长交接记录本身的有效期。
+    static final long AUTO_HANDOFF_RETRY_MS = 500;
     static final double AUTO_HANDOFF_MAX_DISPLACEMENT_INCHES = 6;
     static final double AUTO_HANDOFF_MAX_HEADING_CHANGE_DEGREES = 15;
 
@@ -129,6 +131,8 @@ public final class Config {
     static final double TURRET_SECONDARY_LEFT_POSITION = Double.NaN;
     // 【待校准】共用角度指令变化上限，单位为炮台轴的度/秒。
     static final double TURRET_DEGREES_PER_SECOND = Double.NaN;
+    // 炮台跟踪和解缠结束判断使用的指令角容差，单位为度。
+    static final double TURRET_AIM_TOLERANCE_DEGREES = 2;
 
     // 【待确认】机器人硬件配置中 Gate 位置舵机的名称。
     static final String GATE_NAME = "";
@@ -157,6 +161,10 @@ public final class Config {
     static final boolean SHOOTING_ENABLED = false;
     // 【待校准】发送放球位置给 Gate 舵机后，等待机构实际到位再送料。填入实测耗时，单位 ms。
     static final long GATE_OPEN_DELAY_MS = 0;
+    // 【待校准】下发 Gate 开门指令到首球离开飞轮的实测毫秒数，包含开门等待与送料。
+    static final long RUN_AND_SHOOT_GATE_TO_RELEASE_MS = 0;
+    // 【待校准】球离开飞轮到到达目标的实测毫秒数，先用常用距离的值。两项均为正时启用补偿。
+    static final long RUN_AND_SHOOT_FLIGHT_MS = 0;
     // 【待校准】从送料电机正转开始计时，单位 ms。计满后先停送料，再关 Gate。
     static final long SHOT_FEED_MS = 0;
     // 【待校准】从下发挡球指令到 Gate 实物关好的等待时间，单位 ms。开赛后和放球后都要等完才收球。
@@ -164,8 +172,6 @@ public final class Config {
     static final long GATE_CLOSE_DELAY_MS = 0;
     // 【待校准】发射时两台吸取马达共用的正转送料功率，范围 (0, 1]。NaN 沿用 INTAKE_POWER。
     static final double SHOT_FEED_POWER = Double.NaN;
-    // 【待校准】停吸取或完成短反转后等待飞轮进入转速容差的上限，填正值，单位 ms。
-    static final long SHOT_READY_TIMEOUT_MS = 0;
     // 【待校准】飞轮固定/动态转速都使用实测有效射距，单位是炮台轴到目标的水平距离（英寸）。
     static final double SHOT_MIN_DISTANCE_INCHES = Double.NaN;
     static final double SHOT_MAX_DISTANCE_INCHES = Double.NaN;
@@ -192,7 +198,7 @@ public final class Config {
     static final double FLYWHEEL_TEST_RPM = Double.NaN;
     // 【待校准】飞轮轴闭环目标的最高转速。
     static final double FLYWHEEL_MAX_RPM = Double.NaN;
-    // 【待校准】开 Gate 前允许实测轴速偏离目标的 RPM，填正值。进容差的那一轮即可开门。
+    // 【待校准】遥测显示飞轮到速所用的误差容差，单位 RPM。
     static final double FLYWHEEL_READY_TOLERANCE_RPM = Double.NaN;
 
     // 【待校准】共轴软件环使用一组 new PIDFCoefficients(p, i, d, f)，调试和比赛共用。
