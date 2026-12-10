@@ -13,16 +13,20 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class PinpointLocalization {
     enum Startup { FIXED_START, READ_ONLY, AUTO_HANDOFF }
 
+    private static final double START_POSITION_TOLERANCE_INCHES = 0.5;
+    private static final double START_HEADING_TOLERANCE_DEGREES = 2;
+
     private static final class Handoff {
         final GoBildaPinpointDriver device;
         final Pose2D pose;
         final Config.Opening opening;
-        final long recordedNanos = System.nanoTime();
+        final long recordedNanos;
 
-        Handoff(GoBildaPinpointDriver device, Pose2D pose, Config.Opening opening) {
+        Handoff(GoBildaPinpointDriver device, Pose2D pose, Config.Opening opening, long recordedNanos) {
             this.device = device;
             this.pose = pose;
             this.opening = opening;
+            this.recordedNanos = recordedNanos;
         }
 
         boolean isRecent() {
@@ -30,12 +34,8 @@ public final class PinpointLocalization {
         }
 
         boolean matches(Pose2D current) {
-            double dx = current.getX(DistanceUnit.INCH) - pose.getX(DistanceUnit.INCH);
-            double dy = current.getY(DistanceUnit.INCH) - pose.getY(DistanceUnit.INCH);
-            double angle = AngleUnit.normalizeDegrees(
-                    current.getHeading(AngleUnit.DEGREES) - pose.getHeading(AngleUnit.DEGREES));
-            return Math.hypot(dx, dy) <= Config.AUTO_HANDOFF_MAX_DISPLACEMENT_INCHES
-                    && Math.abs(angle) <= Config.AUTO_HANDOFF_MAX_HEADING_CHANGE_DEGREES;
+            return posesMatch(current, pose, Config.AUTO_HANDOFF_MAX_DISPLACEMENT_INCHES,
+                    Config.AUTO_HANDOFF_MAX_HEADING_CHANGE_DEGREES);
         }
     }
 
@@ -45,8 +45,12 @@ public final class PinpointLocalization {
     private final Startup startup;
     private Config.Opening opening;
     private Handoff pendingHandoff;
+    private Long handoffStartedNanos;
     private GoBildaPinpointDriver driver;
     private Pose2D pose;
+    private Pose2D lastConfirmedPose;
+    private long lastConfirmedPoseNanos;
+    private boolean startPoseWriteRequested;
     private boolean startPoseApplied;
     private String status;
 
@@ -112,6 +116,13 @@ public final class PinpointLocalization {
     }
 
     public void update() {
+        readPose();
+        if (driver != null && handoffStartedNanos != null && !startPoseApplied) {
+            updateHandoff();
+        }
+    }
+
+    private void readPose() {
         pose = null;
         if (driver == null) {
             return;
@@ -121,20 +132,21 @@ public final class PinpointLocalization {
         try {
             driver.update();
             GoBildaPinpointDriver.DeviceStatus deviceStatus = driver.getDeviceStatus();
+            // I²C 空帧可能同时读出 NOT_READY 和 0 周期。CALIBRATING 是明确的设备状态。
+            if ((deviceStatus == GoBildaPinpointDriver.DeviceStatus.READY
+                    || deviceStatus == GoBildaPinpointDriver.DeviceStatus.NOT_READY) && driver.getLoopTime() <= 0) {
+                status = "Pinpoint 缺少有效的本轮读数";
+                return;
+            }
             if (deviceStatus != GoBildaPinpointDriver.DeviceStatus.READY) {
                 handleUnavailableStatus(deviceStatus);
                 return;
             }
-            // SDK 的可变批量读取路径不会把空的循环时间标记为读数故障。
-            if (driver.getLoopTime() <= 0) {
-                status = "Pinpoint 缺少有效的本轮读数";
-                return;
-            }
-            if (startup == Startup.FIXED_START && !startPoseApplied) {
+            if (startup == Startup.FIXED_START && !startPoseWriteRequested) {
                 applyingStartPose = true;
                 driver.setPosition(startPose);
-                startPoseApplied = true;
-                status = "已写入起始位姿，等待新数据";
+                startPoseWriteRequested = true;
+                status = "已下发起始位姿，等待读回确认";
                 return;
             }
 
@@ -142,6 +154,14 @@ public final class PinpointLocalization {
             if (!isValidPose(current)) {
                 status = "Pinpoint 位姿数值无效";
                 return;
+            }
+            if (startup == Startup.FIXED_START && !startPoseApplied) {
+                if (!posesMatch(current, startPose, START_POSITION_TOLERANCE_INCHES,
+                        START_HEADING_TOLERANCE_DEGREES)) {
+                    status = "Pinpoint 读回位姿与配置起点不符";
+                    return;
+                }
+                startPoseApplied = true;
             }
             pose = current;
             switch (startup) {
@@ -152,6 +172,8 @@ public final class PinpointLocalization {
                     status = "READY · 只读当前设备基准";
                     break;
                 case FIXED_START:
+                    lastConfirmedPose = current;
+                    lastConfirmedPoseNanos = System.nanoTime();
                     status = "READY";
                     break;
             }
@@ -170,24 +192,34 @@ public final class PinpointLocalization {
             return;
         }
         if (startup == Startup.AUTO_HANDOFF) {
-            // INIT 的位姿用于预览，START 读取一帧新位姿并完成一次交接。
+            // INIT 的位姿用于预览。START 以后等待一帧可用于交接的位姿。
+            handoffStartedNanos = System.nanoTime();
             update();
-            if (pose == null || !pendingHandoff.isRecent() || !pendingHandoff.matches(pose)
-                    || !AUTO_HANDOFF.compareAndSet(pendingHandoff, null)) {
-                disable(pose == null ? "AUTO 交接失败 · " + status
-                        : "AUTO 交接失败：记录已失效或与结束位姿偏差过大");
-            } else {
-                startPoseApplied = true;
-                status = "READY · 延续 AUTO 场地基准";
-            }
         } else if (!startPoseApplied) {
-            disable("开赛前未建立场地基准，请回起点重新初始化");
+            disable("开赛前未确认场地起点，请回起点重新初始化 · " + status);
+        }
+    }
+
+    private void updateHandoff() {
+        if (!pendingHandoff.isRecent() || AUTO_HANDOFF.get() != pendingHandoff) {
+            disable("AUTO 交接失败：结束记录已失效");
+        } else if ((System.nanoTime() - handoffStartedNanos) / 1_000_000L >= Config.AUTO_HANDOFF_RETRY_MS) {
+            disable("AUTO 交接失败：等待有效位姿超时 · " + status);
+        } else if (pose == null) {
+            status = "等待 AUTO 交接有效位姿 · " + status;
+        } else if (!pendingHandoff.matches(pose) || !AUTO_HANDOFF.compareAndSet(pendingHandoff, null)) {
+            disable("AUTO 交接失败：结束记录已失效或位姿偏差过大");
+        } else {
+            startPoseApplied = true;
+            status = "READY · 延续 AUTO 场地基准";
         }
     }
 
     void recordAutoHandoff() {
-        if (startup == Startup.FIXED_START && pose != null) {
-            AUTO_HANDOFF.set(new Handoff(driver, pose, opening));
+        if (startup == Startup.FIXED_START && lastConfirmedPose != null) {
+            // STOP 的读数无效时沿用最后一帧，交接期限仍从该帧的采样时间计算。
+            Handoff handoff = new Handoff(driver, lastConfirmedPose, opening, lastConfirmedPoseNanos);
+            AUTO_HANDOFF.set(handoff.isRecent() ? handoff : null);
         }
     }
 
@@ -198,6 +230,7 @@ public final class PinpointLocalization {
     private void disable(String reason) {
         driver = null;
         pose = null;
+        lastConfirmedPose = null;
         status = reason;
     }
 
@@ -226,5 +259,14 @@ public final class PinpointLocalization {
                 && Double.isFinite(value.getX(DistanceUnit.INCH))
                 && Double.isFinite(value.getY(DistanceUnit.INCH))
                 && Double.isFinite(value.getHeading(AngleUnit.RADIANS));
+    }
+
+    private static boolean posesMatch(Pose2D current, Pose2D reference, double positionTolerance,
+                                      double headingTolerance) {
+        double dx = current.getX(DistanceUnit.INCH) - reference.getX(DistanceUnit.INCH);
+        double dy = current.getY(DistanceUnit.INCH) - reference.getY(DistanceUnit.INCH);
+        double angle = AngleUnit.normalizeDegrees(
+                current.getHeading(AngleUnit.DEGREES) - reference.getHeading(AngleUnit.DEGREES));
+        return Math.hypot(dx, dy) <= positionTolerance && Math.abs(angle) <= headingTolerance;
     }
 }

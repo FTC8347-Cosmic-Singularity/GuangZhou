@@ -42,6 +42,9 @@ final class Flywheel {
         if (!configured) {
             return status;
         }
+        if (targetRpm == 0 && ownsOutputs) {
+            return "飞轮尚未成功下发零功率";
+        }
         if (!(rpm > 0 && rpm <= Config.FLYWHEEL_MAX_RPM)) {
             return "飞轮目标转速须为正且不超过上限";
         }
@@ -72,6 +75,9 @@ final class Flywheel {
         if (!configured) {
             return;
         }
+        if (targetRpm == 0 && ownsOutputs) {
+            stop();
+        }
         boolean running = targetRpm > 0;
         if (running && !ownsOutputs) {
             ownsOutputs = true;
@@ -87,11 +93,7 @@ final class Flywheel {
         }
     }
 
-    boolean hasReadyCalibration() {
-        return readyCheckEnabled;
-    }
-
-    boolean isReady() {
+    private boolean isReady() {
         return readyCheckEnabled && targetRpm > 0 && shaftRpm > 0
                 && Math.abs(shaftRpm - targetRpm) <= Config.FLYWHEEL_READY_TOLERANCE_RPM;
     }
@@ -121,7 +123,6 @@ final class Flywheel {
         telemetry.addData("两台马达共用功率", "%.3f", commandedPower);
         telemetry.addData("飞轮轴目标/误差 (RPM)", "%.1f / %.1f", targetRpm, targetRpm - shaftRpm);
         telemetry.addData("飞轮轴到速", readyCheckEnabled ? (isReady() ? "是" : "否") : "未配置");
-        telemetry.addData("飞轮轴 PIDF", validGains ? pidf : "未填写或无效");
     }
 
     private double calculatePower(long now) {
